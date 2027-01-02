@@ -26,12 +26,21 @@ def get_contentpackmanifest_path(game_type):
     else:
         return "MoM/contentPacksManifestDownload.ini"
 
-def fetch_scenario_ini(url, scenario_name=None, retries=3, delay=2):
+SUPPORTED_METADATA_EXTENSIONS = (".ini", ".properties")
+
+def fetch_scenario_ini(url, scenario_name=None, retries=3, delay=2, return_filename=False):
     """
-    Fetch the first .ini file found in the given external repository URL.
-    Tries to list files in the repo and fetch the first .ini file found.
-    If not a GitHub raw URL, tries to fetch {url}/{scenario_name}.ini directly.
+    Fetch the scenario metadata file (.ini or .properties) matching scenario_name
+    from the given external repository URL.
+    For GitHub raw URLs, lists files in the repo and prefers .ini over .properties.
+    For non-GitHub URLs, tries to fetch {url}/{scenario_name}.ini then .properties directly.
+    When return_filename is True, returns (content, filename) or (None, None).
     """
+    def _result(content, filename=None):
+        if return_filename:
+            return content, filename
+        return content
+
     if url.endswith('/'):
         url = url[:-1]
 
@@ -57,52 +66,67 @@ def fetch_scenario_ini(url, scenario_name=None, retries=3, delay=2):
                         files = resp.json()
                         if not isinstance(files, list):
                             logging.warning(f"API response is not a list at {api_url}: {files}")
-                            return None
-                        ini_file = None
-                        for file in files:
-                            if scenario_name and file["name"].lower() == f"{scenario_name.lower()}.ini":
-                                ini_file = file["download_url"]
-                                break
-                        if ini_file:
-                            ini_resp = requests.get(ini_file, timeout=20)
-                            if ini_resp.status_code == 200:
-                                logging.info(f"Successfully fetched ini file from: {ini_file}")
-                                return ini_resp.text
+                            return _result(None)
+                        metadata_file = None
+                        metadata_filename = None
+                        if scenario_name:
+                            files_by_name = {
+                                file["name"].lower(): file
+                                for file in files
+                                if file.get("name") and file.get("download_url")
+                            }
+                            for ext in SUPPORTED_METADATA_EXTENSIONS:
+                                candidate = f"{scenario_name.lower()}{ext}"
+                                if candidate in files_by_name:
+                                    matched = files_by_name[candidate]
+                                    metadata_file = matched["download_url"]
+                                    metadata_filename = matched["name"]
+                                    break
+                        if metadata_file:
+                            file_resp = requests.get(metadata_file, timeout=20)
+                            if file_resp.status_code == 200:
+                                logging.info(f"Successfully fetched metadata file from: {metadata_file}")
+                                return _result(file_resp.text, metadata_filename)
                             else:
-                                logging.warning(f"Failed to fetch ini file from: {ini_file} (status {ini_resp.status_code}), attempt {attempt}/{retries}")
+                                logging.warning(f"Failed to fetch metadata file from: {metadata_file} (status {file_resp.status_code}), attempt {attempt}/{retries}")
                         else:
-                            logging.warning(f"No .ini file found in repo listing at {api_url}")
-                            return None
+                            logging.warning(f"No .ini or .properties file found in repo listing at {api_url}")
+                            return _result(None)
                     else:
                         logging.warning(f"Failed to list files from {api_url} (status {resp.status_code}), attempt {attempt}/{retries}")
                 except Exception as e:
-                    logging.error(f"Exception while listing/fetching ini file from {api_url} (attempt {attempt}/{retries}): {e}")
+                    logging.error(f"Exception while listing/fetching metadata file from {api_url} (attempt {attempt}/{retries}): {e}")
                 if attempt < retries:
                     time.sleep(delay)
-            logging.error(f"All attempts failed to fetch .ini file from repo at {api_url}")
-            return None
+            logging.error(f"All attempts failed to fetch .ini/.properties file from repo at {api_url}")
+            return _result(None)
         else:
             logging.warning(f"URL path does not have enough parts to extract user/repo/branch: {url} (parts: {parts})")
     else:
-        # Try fetching {url}/{scenario_name}.ini directly for non-GitHub URLs
+        # Try fetching {url}/{scenario_name}.ini or .properties directly for non-GitHub URLs
         if scenario_name:
-            ini_url = f"{url}/{scenario_name}.ini"
-            for attempt in range(1, retries + 1):
-                try:
-                    resp = requests.get(ini_url, timeout=20)
-                    if resp.status_code == 200:
-                        logging.info(f"Successfully fetched ini file from: {ini_url}")
-                        return resp.text
-                    else:
-                        logging.warning(f"Failed to fetch ini file from: {ini_url} (status {resp.status_code}), attempt {attempt}/{retries}")
-                except Exception as e:
-                    logging.error(f"Exception while fetching ini file from {ini_url} (attempt {attempt}/{retries}): {e}")
-                if attempt < retries:
-                    time.sleep(delay)
-            logging.error(f"All attempts failed to fetch .ini file from {ini_url}")
+            for ext in SUPPORTED_METADATA_EXTENSIONS:
+                file_url = f"{url}/{scenario_name}{ext}"
+                filename = f"{scenario_name}{ext}"
+                for attempt in range(1, retries + 1):
+                    try:
+                        resp = requests.get(file_url, timeout=20)
+                        if resp.status_code == 200:
+                            logging.info(f"Successfully fetched metadata file from: {file_url}")
+                            return _result(resp.text, filename)
+                        elif resp.status_code == 404:
+                            logging.info(f"Metadata file not found at: {file_url} (status 404)")
+                            break
+                        else:
+                            logging.warning(f"Failed to fetch metadata file from: {file_url} (status {resp.status_code}), attempt {attempt}/{retries}")
+                    except Exception as e:
+                        logging.error(f"Exception while fetching metadata file from {file_url} (attempt {attempt}/{retries}): {e}")
+                    if attempt < retries:
+                        time.sleep(delay)
+            logging.error(f"All attempts failed to fetch .ini/.properties file from {url} for {scenario_name}")
         else:
             logging.warning(f"No scenario_name provided for non-GitHub URL: {url}")
-    return None
+    return _result(None)
 
 def fetch_stats():
     """
@@ -152,7 +176,7 @@ def get_repo_file_info(url, retries=3, delay=2, file_extension=".valkyrie"):
             token = os.environ.get("GITHUB_TOKEN")
             if token:
                 headers["Authorization"] = f"token {token}"
-            
+
             target_file_path = None
             target_filename = None
 
@@ -180,11 +204,11 @@ def get_repo_file_info(url, retries=3, delay=2, file_extension=".valkyrie"):
                     logging.error(f"Exception while listing files from {api_url} (attempt {attempt}/{retries}): {e}")
                 if attempt < retries:
                     time.sleep(delay)
-            
+
             if not target_file_path:
                 logging.warning(f"No {file_extension} file found after all attempts in {api_url}")
                 return default_result
-            
+
             # Now get the commit date
             repo_api = f"https://api.github.com/repos/{user}/{repo}/commits?sha={branch}&path={target_file_path}"
             for attempt in range(1, retries + 1):
@@ -204,7 +228,7 @@ def get_repo_file_info(url, retries=3, delay=2, file_extension=".valkyrie"):
                     logging.error(f"Exception while fetching commits from {repo_api} (attempt {attempt}/{retries}): {e}")
                 if attempt < retries:
                     time.sleep(delay)
-            
+
             logging.error(f"All attempts failed to fetch commit date for {target_file_path}")
             return default_result
         else:
@@ -250,32 +274,50 @@ def process_scenario_section(section, config, stats_map=None, file_extension=".v
         logging.warning(f"Section [{section}] missing 'external' entry, skipping.")
         return None
     external_url = config[section]["external"]
-    scenario_ini_content = fetch_scenario_ini(external_url, scenario_name=section)
-    if not scenario_ini_content:
-        logging.warning(f"Could not fetch scenario.ini for [{section}], skipping.")
+    scenario_content, metadata_filename = fetch_scenario_ini(
+        external_url, scenario_name=section, return_filename=True
+    )
+    if not scenario_content:
+        logging.warning(f"Could not fetch scenario metadata (.ini/.properties) for [{section}], skipping.")
         return None
 
-    # Parse scenario.ini with interpolation disabled to handle '%' characters
-    scenario_config = configparser.ConfigParser(interpolation=None)
+    is_properties = bool(metadata_filename and metadata_filename.lower().endswith(".properties"))
+    comment_prefixes = ('#', ';', '!') if is_properties else ('#', ';')
+
+    # Parse metadata file with interpolation disabled to handle '%' characters
+    scenario_config = configparser.ConfigParser(
+        interpolation=None,
+        comment_prefixes=comment_prefixes
+    )
     scenario_config.optionxform = str
 
     # Try parsing, and if a BOM is present or a section header error occurs, try to recover
     try:
-        scenario_config.read_string(scenario_ini_content)
+        scenario_config.read_string(scenario_content)
     except configparser.MissingSectionHeaderError as e:
-        logging.warning(f"Missing section header or BOM in scenario.ini for [{section}]: {e}. Trying to recover by stripping BOM and retrying.")
+        logging.warning(f"Missing section header or BOM in {metadata_filename} for [{section}]: {e}. Trying to recover.")
         # Remove BOM if present and try again
-        cleaned_content = scenario_ini_content.lstrip('\ufeff')
+        cleaned_content = scenario_content.lstrip('\ufeff')
         try:
             scenario_config.read_string(cleaned_content)
+        except configparser.MissingSectionHeaderError:
+            if not is_properties:
+                logging.error(f"Failed to parse {metadata_filename} for [{section}] after BOM removal: {e}")
+                return None
+            # Support standard sectionless .properties files by wrapping under [Quest]
+            try:
+                scenario_config.read_string(f"[Quest]\n{cleaned_content}")
+            except Exception as e2:
+                logging.error(f"Failed to parse .properties file {metadata_filename} for [{section}]: {e2}")
+                return None
         except Exception as e2:
-            logging.error(f"Failed to parse scenario.ini for [{section}] after BOM removal: {e2}")
+            logging.error(f"Failed to parse {metadata_filename} for [{section}] after BOM removal: {e2}")
             return None
     except configparser.InterpolationSyntaxError as e:
-        logging.error(f"Interpolation error while parsing scenario.ini for [{section}]: {e}")
+        logging.error(f"Interpolation error while parsing {metadata_filename} for [{section}]: {e}")
         return None
     except Exception as e:
-        logging.error(f"General error while parsing scenario.ini for [{section}]: {e}")
+        logging.error(f"General error while parsing {metadata_filename} for [{section}]: {e}")
         return None
 
     # Rename [Quest] to [ScenarioName]
@@ -291,11 +333,11 @@ def process_scenario_section(section, config, stats_map=None, file_extension=".v
 
     # Get repo info (date and filename)
     repo_info = get_repo_file_info(external_url, file_extension=file_extension)
-    
+
     # Add url and latest_update
     scenario_data["url"] = external_url
     scenario_data["latest_update"] = repo_info["date"]
-    
+
     # Inject stats if available
     # Try multiple candidates for matching stats:
     # 1. The actual filename found in the repo (if any).
@@ -337,10 +379,10 @@ def process_scenario_section(section, config, stats_map=None, file_extension=".v
 def process_manifest(manifest_path, output_path):
     logging.info(f"---------------------------------")
     logging.info("Manifest path to update: " + output_path)
-    
+
     # Fetch stats once
     stats_map = fetch_stats()
-    
+
     config = parse_manifest_ini(manifest_path)
     scenarios = []
 
@@ -360,7 +402,7 @@ def process_manifest(manifest_path, output_path):
 def process_contentpacks_manifest(cp_manifest_path, cp_output_path):
     logging.info(f"---------------------------------")
     logging.info(f"Processing ContentPacks manifest: {cp_manifest_path}")
-    
+
     # Fetch stats once (or reuse if we wanted to pass it in, but fetching again is safer/easier for now as it's cheap)
     stats_map = fetch_stats()
 
